@@ -214,11 +214,11 @@
     code: 'OL', dir: 'I', label: 'Offer letter', group: 'team', sign: 'sign', icon: 'badge',
     sections: [
       { title: 'Candidate', fields: [{ k: 'personId', type: 'person', label: 'Candidate', required: true, allowNew: true, newKind: 'candidate', kinds: ['candidate', 'intern'] }] },
-      { title: 'Role and pay', fields: [
+      { title: 'Role and monthly pay', fields: [
         { k: 'designation', type: 'text', label: 'Designation', required: true, max: 60, suggest: ['Junior Interior Designer', 'Interior Designer', 'Site Supervisor', 'Architect'] },
         { k: 'joiningDate', type: 'date', label: 'Joining date', required: true },
-        { k: 'probationSalary', type: 'money', label: 'During probation', required: true, half: true, suffix: 'per month' },
-        { k: 'confirmedSalary', type: 'money', label: 'After confirmation', required: true, half: true, suffix: 'per month' },
+        { k: 'probationSalary', type: 'money', label: 'Salary in probation', required: true, half: true, suffix: 'per month' },
+        { k: 'confirmedSalary', type: 'money', label: 'Salary after', required: true, half: true, suffix: 'per month' },
       ] },
       { title: 'Notice period', fields: [
         { k: 'noticeProbation', type: 'text', label: 'During probation', required: true, half: true, max: 30, suggest: ['15 days', '1 month'] },
@@ -503,6 +503,85 @@
     },
   };
 
+
+  /* Payslip (system-generated, no signature). One fixed component, one optional second component, no deductions. */
+  const MONTHS_ = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  function isMonth(m) { return /^\d{4}-(0[1-9]|1[0-2])$/.test(String(m || '')); }
+  function monthLabel(m) { return isMonth(m) ? MONTHS_[+m.slice(5, 7) - 1] + ' ' + m.slice(0, 4) : ''; }
+  function monthShift(m, n) { const y = +m.slice(0, 4), mo = +m.slice(5, 7) - 1 + n; const d = new Date(Date.UTC(y, mo, 1)); return d.toISOString().slice(0, 7); }
+  function monthDays(m) { return new Date(Date.UTC(+m.slice(0, 4), +m.slice(5, 7), 0)).getUTCDate(); }
+  function payslipsOf(ctx, personId) { return rowsFor(ctx, r => r.type === 'PS' && r.personId === personId).sort((a, b) => String((b.data || {}).month).localeCompare(String((a.data || {}).month))); }
+  function salaryFor(ctx, personId, month) {
+    // newest wins: last payslip, then confirmation letter, then offer letter (probation pay until probation ends)
+    const ps = payslipsOf(ctx, personId)[0]; if (ps && ps.data && ps.data.fixed) return { fixed: ps.data.fixed, from: 'last payslip' };
+    const pc = latest(rowsFor(ctx, r => r.type === 'PC' && r.personId === personId)); if (pc && pc.data && pc.data.salary) return { fixed: pc.data.salary, from: 'confirmation letter' };
+    const ol = offerOf(ctx, personId); const od = ol && ol.data || {};
+    if (ol && od.joiningDate) { const end = U.addMonths(od.joiningDate, +od.probationMonths || 6).slice(0, 7); const sal = month && month >= end ? od.confirmedSalary : od.probationSalary; if (sal) return { fixed: sal, from: 'offer letter' }; }
+    return null;
+  }
+  T.PS = {
+    code: 'PS', dir: 'I', label: 'Payslip', hint: 'Monthly salary', group: 'team', sign: 'system', icon: 'wallet',
+    sections: [
+      { title: 'Employee', fields: [{ k: 'personId', type: 'person', label: 'Employee', required: true, kinds: ['employee'] }] },
+      { title: 'Pay', fields: [
+        { k: 'month', type: 'month', label: 'Salary for', required: true },
+        { k: 'fixed', type: 'money', label: 'Fixed salary', required: true, suffix: 'for the month' },
+        { k: 'otherLabel', type: 'text', label: 'Other component', half: true, max: 40, suggest: ['Bonus', 'Incentive', 'Arrears', 'Reimbursement'] },
+        { k: 'otherAmount', type: 'money', label: 'Amount (optional)', half: true },
+        { k: '_netpay', type: 'netpay' },
+      ] },
+      { title: 'Payment', fields: [
+        { k: 'mode', type: 'chips', label: 'Paid by', options: ['Bank transfer', 'UPI', 'Cheque', 'Cash'], required: true },
+        { k: 'paidOn', type: 'date', label: 'Paid on', required: true, half: true },
+        { k: 'txnRef', type: 'text', label: 'Reference (optional)', placeholder: 'UTR / cheque no.', half: true, max: 40 },
+      ] },
+    ],
+    defaults(ctx) { return { month: monthShift(U.todayISO(ctx.now).slice(0, 7), -1), otherLabel: 'Bonus', mode: 'Bank transfer', paidOn: U.todayISO(ctx.now) }; },
+    prefill(d, ctx) {
+      const last = payslipsOf(ctx, d.personId)[0];
+      if (last && last.data) { const ld = last.data; d.mode = ld.mode || d.mode; d.otherLabel = ld.otherLabel || d.otherLabel; if (isMonth(ld.month) && (!d.month || d.month <= ld.month)) d.month = monthShift(ld.month, 1); }
+      const s = salaryFor(ctx, d.personId, d.month); if (s) d.fixed = String(s.fixed);
+      return d;
+    },
+    similar(d, ctx) { const o = { otherAmount: '', txnRef: '', paidOn: U.todayISO(ctx.now) }; if (isMonth(d.month)) o.month = monthShift(d.month, 1); return o; },
+    validate(d, ctx) {
+      const e = {}; const now = U.todayISO(ctx.now).slice(0, 7);
+      if (!req(d.personId)) e.personId = 'Pick the employee.';
+      if (!isMonth(d.month)) e.month = 'Choose the month.'; else if (d.month > now) e.month = 'That month hasn\'t started yet.';
+      const f = U.toPaise(d.fixed); if (f == null || f <= 0) e.fixed = 'Enter the fixed salary.'; else if (f > 1e10) e.fixed = 'That amount looks too large. Check the digits.';
+      if (req(d.otherAmount)) { const o = U.toPaise(d.otherAmount); if (o == null || o < 0) e.otherAmount = 'Check the amount.'; else if (o > 0 && !req(d.otherLabel)) e.otherLabel = 'Name this component, e.g. Bonus.'; }
+      if (!req(d.mode)) e.mode = 'Choose how it was paid.';
+      if (!U.parseISO(d.paidOn)) e.paidOn = 'Choose the payment date.'; else if (d.paidOn > U.todayISO(ctx.now)) e.paidOn = 'Payment date can\'t be in the future.';
+      return e;
+    },
+    warnings(d, ctx) {
+      const w = [];
+      if (d.personId && isMonth(d.month)) {
+        const dup = payslipsOf(ctx, d.personId).find(r => r.data && r.data.month === d.month && r.id !== d._editingRowId);
+        if (dup) w.push('A payslip for ' + monthLabel(d.month) + ' already exists (' + dup.ref + '). To change it, use Correct on that one instead.');
+        const s = salaryFor(ctx, d.personId, d.month); const f = U.toPaise(d.fixed);
+        const sp = s ? U.toPaise(s.fixed) : null; if (sp && f && f !== sp) w.push('Fixed salary differs from the ' + s.from + ' (' + U.inr(sp) + ').');
+      }
+      if (isMonth(d.month) && U.parseISO(d.paidOn) && d.paidOn < d.month + '-01') w.push('Paid before the month began. Check the month and the date.');
+      return w;
+    },
+    build(d, ctx) {
+      const p = byId(ctx.people, d.personId) || {};
+      const f = U.toPaise(d.fixed) || 0; const o = U.toPaise(d.otherAmount) || 0; const net = f + o;
+      const period = isMonth(d.month) ? '1–' + monthDays(d.month) + ' ' + monthLabel(d.month) : '';
+      const rows = [['Fixed salary', U.inr(f)]]; if (o > 0) rows.push([d.otherLabel || 'Bonus', U.inr(o)]);
+      const blocks = [
+        { t: 'title', text: 'Payslip – ' + monthLabel(d.month) },
+        { t: 'kv', rows: [['Employee', p.name, true], ['Person ID', p.id], ['Designation', p.designation], ['Pay period', period], ['Paid on', U.fmtDate(d.paidOn)], ['Paid by', d.mode + (req(d.txnRef) ? '  ·  ' + d.txnRef : '')]] },
+        { t: 'table', cols: [{ label: 'Earnings', w: 3 }, { label: 'Amount', w: 1.4, align: 'right' }], rows, foot: ['Total earnings', U.inr(net)] },
+        { t: 'amount', label: 'NET PAY', amount: U.inr(net), words: U.rupeesLine(net) },
+        signBlock(ctx, d, 'system'),
+      ];
+      return { title: 'Payslip – ' + monthLabel(d.month), recipient: p.name, personId: p.id, amount: net, blocks,
+        summary: [['Employee', p.name], ['Month', monthLabel(d.month)], ['Fixed salary', U.inr(f)], o > 0 ? [d.otherLabel || 'Bonus', U.inr(o)] : null, ['Net pay', U.inr(net)], ['', U.rupeesLine(net)], ['Paid', d.mode + ' · ' + U.fmtDateShort(d.paidOn)]].filter(Boolean) };
+    },
+  };
+
   /* Quotation number (no PDF) */
   T.QT = {
     code: 'QT', dir: 'E', label: 'Quotation no.', hint: 'Number for the sheet', group: 'client', sign: 'none', noPdf: true, icon: 'list',
@@ -521,7 +600,7 @@
   function defaultSignatory(ctx) { const s = (ctx.people || []).find(p => p.isSignatory && p.active !== false); return s ? s.id : ''; }
   function defaultManager(ctx) { const s = (ctx.people || []).find(p => p.isManager && p.active !== false); return s ? s.id : defaultSignatory(ctx); }
 
-  const ORDER = { client: ['RC', 'FP', 'LT_E', 'QT'], team: ['OL', 'PC', 'XL', 'IL', 'IC', 'CR', 'LT_I'] };
+  const ORDER = { client: ['RC', 'FP', 'LT_E', 'QT'], team: ['PS', 'OL', 'PC', 'XL', 'IL', 'IC', 'CR', 'LT_I'] };
   function key(code, dir) { return code === 'LT' ? 'LT_' + dir : code; }
   function footer(ctx) { const s = ctx.settings || {}; return 'Studio Adrah, sole proprietorship of ' + (s.proprietor || 'Rahul Ch') + (s.udyamNo ? '  ·  Udyam Reg. No. ' + s.udyamNo : ''); }
   function firm(ctx) { const s = ctx.settings || {}; return { phone: s.phone || '+91 7207261076', email: s.email || 'studioadrah@gmail.com', address: s.address || 'H. No. 6-9, Anupuram Colony, Dr. AS Rao Nagar, Kapra, Hyderabad 500062' }; }
@@ -534,13 +613,16 @@
       const end = U.addMonths(ol.data.joiningDate, +ol.data.probationMonths || 6);
       if (end <= today) out.push({ type: 'PC', text: 'Probation ended on ' + U.fmtDateShort(end) + '. Issue the confirmation letter?', cta: 'Issue confirmation' });
     }
+    const lastPs = payslipsOf(ctx, person.id)[0]; const due = monthShift(today.slice(0, 7), -1);
+    if (person.kind === 'employee' && person.active !== false && lastPs && lastPs.data && isMonth(lastPs.data.month) && lastPs.data.month < due && !hasDoc(ctx, person.id, 'XL'))
+      out.push({ type: 'PS', text: 'No payslip yet for ' + monthLabel(due) + '.', cta: 'Issue payslip' });
     const il = internshipOf(ctx, person.id);
     if (il && !hasDoc(ctx, person.id, 'IC') && il.data && il.data.endDate && il.data.endDate <= today)
       out.push({ type: 'IC', text: 'Internship ended on ' + U.fmtDateShort(il.data.endDate) + '. Issue the certificate?', cta: 'Issue certificate' });
     return out;
   }
 
-  const api = { T, ORDER, key, footer, firm, projectFinance, offerOf, internshipOf, nextFor, byId, LIVE, paras };
+  const api = { T, ORDER, key, footer, firm, projectFinance, offerOf, internshipOf, nextFor, byId, LIVE, paras, monthLabel, monthShift, isMonth };
   root.Docs = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof self !== 'undefined' ? self : globalThis);

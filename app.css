@@ -1,6 +1,6 @@
 /* Studio Adrah · Documents */
-@font-face { font-family: 'Montserrat'; src: url('Montserrat-500.ttf?v=1.0.0') format('truetype'); font-weight: 500; font-display: swap; }
-@font-face { font-family: 'Montserrat'; src: url('Montserrat-600.ttf?v=1.0.0') format('truetype'); font-weight: 600; font-display: swap; }
+@font-face { font-family: 'Montserrat'; src: url('Montserrat-500.ttf?v=1.2.0') format('truetype'); font-weight: 500; font-display: swap; }
+@font-face { font-family: 'Montserrat'; src: url('Montserrat-600.ttf?v=1.2.0') format('truetype'); font-weight: 600; font-display: swap; }
 
 :root {
   --ink: #2B2B28; --ink2: #3C3C39; --sub: #5F5F5A; --line: #E3E3DE; --line2: #CDCDC6;
@@ -143,6 +143,7 @@ input:focus, textarea:focus, select:focus { border-color: var(--acc); outline: n
 .money:focus-within { border-color: var(--acc); box-shadow: 0 0 0 3px var(--acc-t); }
 .money input { border: 0; box-shadow: none !important; padding-left: 4px; min-width: 0; }
 .money input.big { font-size: 26px; font-weight: 600; min-height: 60px; }
+.row2 .money .suffix { display: none; }
 .money .cur { padding-left: 14px; color: var(--sub); font-size: 17px; } .money .suffix { padding-right: 14px; color: var(--sub); font-size: 14px; white-space: nowrap; }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .chip { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 14px; border: 1px solid var(--line2); border-radius: 22px; background: var(--card); color: var(--ink); font-size: 15px; font-weight: 500; cursor: pointer; text-align: left; line-height: 1.2; }
@@ -227,3 +228,5 @@ input:focus, textarea:focus, select:focus { border-color: var(--acc); outline: n
 #toast { position: fixed; left: 50%; bottom: calc(92px + var(--safe-b)); z-index: 40; transform: translate(-50%, 20px); width: max-content; max-width: calc(100vw - 32px); padding: 12px 18px; border-radius: 10px; background: var(--ink2); color: var(--bg); font-size: 15px; opacity: 0; pointer-events: none; transition: opacity .18s, transform .18s; }
 #toast.show { opacity: 1; transform: translate(-50%, 0); } #toast.warn { background: var(--bad); color: #fff; }
 @media (min-width: 900px) { #toast { bottom: 28px; } }
+
+.view-h { display: flex; gap: 12px; align-items: flex-start; }

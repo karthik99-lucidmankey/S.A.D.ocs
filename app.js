@@ -3,8 +3,10 @@
   'use strict';
   const { h, icon, sheet, closeSheet, toast } = self.UI;
   const U = self.U, D = self.Docs, A = self.Api, CFG = self.APP_CONFIG || {};
-  const V = CFG.VERSION || '1.0.0';
+  const V = '1.2.0';
   const $app = document.getElementById('app');
+  // never run inside another site's frame (it could trick a tap or read nothing, but must not show records)
+  if (window.top !== window.self) { $app.replaceChildren(h('div', { class: 'boot' }, h('p', { text: 'Studio Adrah Documents can only be opened directly, not inside another website.' }))); return; }
 
   /* ====================== state ====================== */
   const S = {
@@ -20,15 +22,35 @@
   };
   const persistData = () => A.store.set('data', S.data);
   const persistDrafts = () => A.store.set('drafts', S.drafts);
-  self.onSessionExpired = msg => { S.session = null; toast(msg || 'Please sign in again.', 'warn'); go('#/signin'); };
+  const EMPTY = () => ({ settings: {}, people: [], clients: [], projects: [], register: [], users: [], allowlist: [] });
+  function tokenExp(t) {
+    try { const p = String(t).split('.')[0].replace(/-/g, '+').replace(/_/g, '/'); return +JSON.parse(atob(p + '='.repeat((4 - p.length % 4) % 4))).e || 0; } catch (e) { return 0; }
+  }
+  // records cached on the phone go as soon as the sign-in ends; drafts stay for the same person only
+  function wipeRecords() { S.session = null; A.store.del('session'); A.store.del('data'); S.data = EMPTY(); S.lastIssued = null; viewCache.clear(); }
+  function myDrafts() { const me = S.session && S.session.me && S.session.me.id; return Object.values(S.drafts).filter(d => T(d.typeKey) && d.owner === me); }
+  function claimDrafts() {
+    const me = S.session && S.session.me && S.session.me.id; if (!me) return;
+    let changed = false;
+    for (const id in S.drafts) { const d = S.drafts[id]; if (!d.owner) { d.owner = me; changed = true; } else if (d.owner !== me) { delete S.drafts[id]; changed = true; } }
+    if (changed) persistDrafts();
+  }
+  function sessionLive() { if (S.session && tokenExp(S.session.token) > Date.now()) return true; if (S.session) wipeRecords(); return false; }
+  self.onSessionExpired = msg => {
+    // the server ended a sign-in that hadn't run out yet (sign out everywhere, passcode reset, access removed): drafts go too
+    const revoked = S.session && tokenExp(S.session.token) > Date.now();
+    wipeRecords(); if (revoked) { S.drafts = {}; A.store.del('drafts'); }
+    toast(msg || 'Please sign in again.', 'warn'); go('#/signin');
+  };
 
-  const LABEL = { RC: 'Receipt', FP: 'Fee proposal', LT: 'Letter', QT: 'Quotation no.', OL: 'Offer letter', IL: 'Internship letter', IC: 'Internship certificate', PC: 'Confirmation', XL: 'Experience letter', CR: 'Circular' };
+  const LABEL = { RC: 'Receipt', FP: 'Fee proposal', LT: 'Letter', QT: 'Quotation no.', OL: 'Offer letter', IL: 'Internship letter', IC: 'Internship certificate', PC: 'Confirmation', XL: 'Experience letter', CR: 'Circular', PS: 'Payslip' };
   const typeKeyOf = r => r.typeKey || (r.type === 'LT' ? 'LT_' + r.dir : r.type);
   const T = k => D.T[k];
   const live = r => D.LIVE(r.status);
 
   /* ====================== assets ====================== */
   let assetsP = null, pdfjsP = null;
+  const viewCache = new Map(); // opened PDFs, in memory only
   function loadAssets() {
     if (!assetsP) {
       const get = u => fetch(u + '?v=' + V).then(r => { if (!r.ok) throw new Error('asset ' + u); return r.arrayBuffer(); }).then(b => new Uint8Array(b));
@@ -51,7 +73,7 @@
 
   function render() {
     const hash = location.hash || '#/';
-    if (!S.session && hash !== '#/signin') return go('#/signin', true);
+    if (!sessionLive() && hash !== '#/signin') return go('#/signin', true);
     const parts = hash.slice(2).split('/');
     const r = parts[0] || '';
     let view;
@@ -63,6 +85,7 @@
       else if (r === 'preview') view = vPreview(parts[1]);
       else if (r === 'register') view = vRegister();
       else if (r === 'sign') view = vSign(parts[1]);
+      else if (r === 'view') view = vView(parts[1], parts[2]);
       else if (r === 'contacts') view = vContacts();
       else if (r === 'person') view = vPerson(parts[1]);
       else if (r === 'client') view = vClient(parts[1]);
@@ -100,7 +123,7 @@
       const r = await A.call('bootstrap');
       S.data = { settings: r.settings, people: r.people, clients: r.clients, projects: r.projects, register: r.register, users: r.users, allowlist: r.allowlist, serverToday: r.serverToday };
       persistData();
-      const h0 = location.hash; const quiet = /^#\/(draft|preview|new|sign)/.test(h0);
+      const h0 = location.hash; const quiet = /^#\/(draft|preview|new|sign|view)/.test(h0);
       if (!document.querySelector('.sheet-wrap') && !quiet) render();
     } catch (e) { if (!silent && e.code !== 'SESSION') toast(e.message, 'warn'); }
     finally { S.loading = false; }
@@ -122,7 +145,8 @@
     if (ne.client) { map[ne.client.id] = pid.client; ctx.clients.push(Object.assign({}, ne.client, { id: pid.client })); }
     if (ne.project) { map[ne.project.id] = pid.project; ctx.projects.push(Object.assign({}, ne.project, { id: pid.project, clientId: map[ne.project.clientId] || ne.project.clientId, totalAgreed: U.toPaise(ne.project.totalAgreed) || null })); }
     if (ne.person) { map[ne.person.id] = pid.person; ctx.people.push(Object.assign({}, ne.person, { id: pid.person })); }
-    return { ctx, data: remap(dr.data, map), map };
+    const data = remap(dr.data, map); if (dr.supersedes) data._editingRowId = dr.supersedes; // a correction doesn't count the document it replaces
+    return { ctx, data, map };
   }
   function remap(obj, map) { const o = {}; for (const k in obj) o[k] = typeof obj[k] === 'string' && map[obj[k]] ? map[obj[k]] : obj[k]; return o; }
 
@@ -131,8 +155,9 @@
     const t = T(typeKey); if (!t) return null;
     const id = 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     let data = Object.assign({}, t.defaults(ctxBase()), preset || {});
-    if (t.prefill && (data.personId || data.projectId)) data = t.prefill(data, ctxBase());
-    S.drafts[id] = Object.assign({ id, typeKey, data, newEntities: {}, updatedAt: Date.now() }, extra || {});
+    // a correction keeps the original's details exactly; anything else is filled from the records
+    if (t.prefill && (data.personId || data.projectId) && !(extra && extra.supersedes)) data = t.prefill(data, ctxBase());
+    S.drafts[id] = Object.assign({ id, typeKey, data, newEntities: {}, updatedAt: Date.now(), owner: S.session && S.session.me && S.session.me.id }, extra || {});
     persistDrafts();
     return id;
   }
@@ -189,13 +214,14 @@
   }
   function signedIn(r) {
     S.session = { token: r.token, me: r.me }; A.store.set('session', S.session);
-    if (S.data && S.data._owner && S.data._owner !== r.me.id) { S.data = { settings: {}, people: [], clients: [], projects: [], register: [], users: [], allowlist: [] }; }
+    if (S.data && S.data._owner && S.data._owner !== r.me.id) S.data = EMPTY();
+    claimDrafts();
     go('#/', true); refresh().then(() => { S.data._owner = r.me.id; persistData(); });
   }
 
   /* ====================== home ====================== */
   function vHome() {
-    const drafts = Object.values(S.drafts).filter(d => T(d.typeKey)).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 3);
+    const drafts = myDrafts().sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 3);
     const tile = k => { const t = T(k); return h('a', { href: '#/new/' + k, class: 'tile' }, icon(t.icon, 24), h('span', { class: 'tile-l', text: t.label }), t.hint ? h('span', { class: 'tile-h', text: t.hint }) : null); };
     const row = k => { const t = T(k); return h('a', { href: '#/new/' + k, class: 'rtile' }, icon(t.icon, 20), h('span', { text: t.label })); };
     const recent = (S.data.register || []).filter(r => r.type !== 'QT').sort((a, b) => String(b.issuedAt).localeCompare(String(a.issuedAt))).slice(0, 3);
@@ -217,14 +243,15 @@
   function vNew(k, preset) {
     if (!T(k)) { go('#/', true); return null; }
     let p = {};
-    if (preset) { try { p = JSON.parse(decodeURIComponent(preset)); } catch (e) {} }
+    // a link may pre-select a person, client or project by ID, nothing else
+    if (preset) { try { const raw = JSON.parse(decodeURIComponent(preset)); ['personId', 'clientId', 'projectId'].forEach(k => { if (typeof raw[k] === 'string' && /^(SA-\d{2,4}|C\d{3,5}|P\d{3,5})$/.test(raw[k])) p[k] = raw[k]; }); } catch (e) {} }
     const id = newDraft(k, p);
     go('#/draft/' + id, true); return null;
   }
 
   function vForm(id) {
     const dr = S.drafts[id];
-    if (!dr || !T(dr.typeKey)) { toast('That draft no longer exists.'); go('#/', true); return null; }
+    if (!dr || !T(dr.typeKey) || dr.owner !== S.session.me.id) { toast('That draft no longer exists.'); go('#/', true); return null; }
     const t = T(dr.typeKey);
     const errs = dr.showErrors ? t.validate(draftCtx(dr).data, draftCtx(dr).ctx) : {};
     const updaters = [];
@@ -355,6 +382,18 @@
         const sugg = (fin && fin.stages.length ? fin.stages.map((s, i) => 'Stage ' + (i + 1) + ' – ' + s.stage) : []).concat(['Advance', 'Part payment', 'Final payment']);
         const inp = h('input', { id, value: d[f.k] || '', maxlength: f.max || 120, autocomplete: 'off', 'aria-invalid': err ? 'true' : false, oninput: e => set(U.cleanText(e.target.value, f.max)) });
         return field(f.label, inp, id, { err, tag: 'Required', extra: h('div', { class: 'chips small' }, sugg.map(s => chip(s, d[f.k] === s, () => { set(s, true); }))) });
+      }
+      case 'month': {
+        // the current month and the 12 before it, newest first
+        const now = U.todayISO(new Date()).slice(0, 7); const opts = []; for (let i = 0; i <= 12; i++) opts.push(D.monthShift(now, -i));
+        if (D.isMonth(d[f.k]) && !opts.includes(d[f.k])) opts.push(d[f.k]);
+        const sel = h('select', { id, 'aria-invalid': err ? 'true' : false, onchange: e => set(e.target.value, true) }, opts.map(m => h('option', { value: m, text: D.monthLabel(m), selected: d[f.k] === m })));
+        return field(f.label, sel, id, { err, tag: tagOf(f) });
+      }
+      case 'netpay': {
+        const box = h('div', { class: 'balance' });
+        const upd = () => { const a = U.toPaise(d.fixed) || 0, b = U.toPaise(d.otherAmount) || 0; box.replaceChildren(h('div', { class: 'kv b' }, h('span', { text: 'Net pay' }), h('span', { text: U.inr(a + b) })), a + b > 0 ? h('span', { class: 'muted small', text: U.rupeesLine(a + b) }) : null); };
+        F.updaters.push(upd); upd(); return box;
       }
       case 'balance': {
         const box = h('div', { class: 'balance' });
@@ -573,10 +612,17 @@
       h('h2', { class: 'sheet-t', text: t.noPdf ? 'Get a quotation number?' : 'Issue this ' + t.label.toLowerCase() + '?' }),
       h('p', { class: 'muted', text: [b.recipient, b.amount ? U.inr(b.amount) : ''].filter(Boolean).join(' · ') }),
       h('p', { text: t.noPdf ? 'The next quotation number will be recorded in the register.' : 'It gets the next reference number, is saved to Drive and can\'t be edited afterwards. Mistakes are fixed by cancelling or correcting it.' }),
-      h('div', { class: 'row2' }, h('button', { class: 'btn', type: 'button', text: 'Not yet', onclick: api.close }), h('button', { class: 'btn primary', type: 'button', autofocus: true, text: t.noPdf ? 'Get number' : 'Issue', onclick: () => issue(dr) }))), { label: 'Confirm issue' });
+      h('div', { class: 'row2' }, h('button', { class: 'btn', type: 'button', text: 'Not yet', onclick: api.close }), h('button', { class: 'btn primary', type: 'button', autofocus: true, text: t.noPdf ? 'Get number' : 'Issue', onclick: e => { e.currentTarget.disabled = true; issue(dr); } }))), { label: 'Confirm issue' });
   }
 
+  const issuing = new Set();
   async function issue(dr) {
+    // one issue at a time per draft: a double tap must not reserve two numbers
+    if (issuing.has(dr.id)) return;
+    issuing.add(dr.id);
+    try { await issueOnce(dr); } finally { issuing.delete(dr.id); }
+  }
+  async function issueOnce(dr) {
     const t = T(dr.typeKey);
     const steps = [['reserve', 'Reserving the number'], ['build', 'Building the PDF'], ['save', t.noPdf ? 'Recording in the register' : 'Saving to Drive and the register']];
     if (t.noPdf) steps.splice(1, 1);
@@ -586,28 +632,35 @@
     const sh = sheet(() => h('div', { class: 'stack' }, h('h2', { class: 'sheet-t', text: t.noPdf ? 'Getting the number…' : 'Issuing…' }), status, errBox), { locked: true, label: 'Issuing' });
     const mark = (k, st) => { if (stepEls[k]) stepEls[k].className = 'step ' + st; };
     let reservation = null;
+    let pending = dr.pending && dr.pending.reservation && dr.pending.reservation.expiresAt > Date.now() + 20000 ? dr.pending : null;
     const fail = (e, released) => {
       sh.setLocked(false);
       Object.values(stepEls).forEach(el => { if (el.classList.contains('busy')) el.className = 'step fail'; });
-      if (reservation && !released) A.call('release', { reservationId: reservation.id }).catch(() => {});
-      errBox.replaceChildren(h('div', { class: 'note bad' }, icon('alert', 20), h('div', { class: 'col' }, h('b', { text: 'Not issued' }), h('span', { text: (e && e.message) || 'Something went wrong.' }), h('span', { class: 'muted small', text: 'No number was used. Your draft is kept.' }))),
+      const unsure = e && e.code === 'UNCONFIRMED';
+      if (!unsure) { if (reservation && !released) A.call('release', { reservationId: reservation.id }).catch(() => {}); if (dr.pending) { delete dr.pending; persistDrafts(); } }
+      errBox.replaceChildren(h('div', { class: 'note bad' }, icon('alert', 20), h('div', { class: 'col' },
+          h('b', { text: unsure ? 'Not confirmed' : 'Not issued' }), h('span', { text: (e && e.message) || 'Something went wrong.' }),
+          h('span', { class: 'muted small', text: unsure ? 'Tap Try again when the connection is back. It will not create a second number.' : 'No number was used. Your draft is kept.' }))),
         h('div', { class: 'row2' }, h('button', { class: 'btn', type: 'button', text: 'Close', onclick: closeSheet }), h('button', { class: 'btn primary', type: 'button', text: 'Try again', onclick: () => issue(dr) })));
     };
     try {
       for (let attempt = 0; attempt < 2; attempt++) {
         mark('reserve', 'busy');
-        const ne = {}; for (const k of ['client', 'project', 'person']) if (dr.newEntities[k]) ne[k] = dr.newEntities[k];
-        // only send new contacts that the document actually uses
-        if (ne.client && dr.data.clientId !== ne.client.id) delete ne.client;
-        if (ne.project && dr.data.projectId !== ne.project.id) delete ne.project;
-        if (ne.person && dr.data.personId !== ne.person.id) delete ne.person;
-        if (ne.project) ne.project = Object.assign({}, ne.project, { totalAgreed: ne.project.totalAgreed ? String(U.toPaise(ne.project.totalAgreed) || '') : '' });
-        const pr = await A.call('prepare', { typeKey: dr.typeKey, newEntities: ne, supersedes: dr.supersedes || null });
-        reservation = pr.reservation;
-        // swap temporary IDs for the real ones
-        if (pr.people) S.data.people = pr.people; if (pr.clients) S.data.clients = pr.clients; if (pr.projects) S.data.projects = pr.projects; if (pr.settings) S.data.settings = pr.settings;
-        for (const k of ['client', 'project', 'person']) { const m = pr.ids && pr.ids[k]; if (m) { for (const f in dr.data) if (dr.data[f] === m.tmp) dr.data[f] = m.id; delete dr.newEntities[k]; } }
-        persistData(); persistDrafts();
+        if (pending) { reservation = pending.reservation; }
+        else {
+          const ne = {}; for (const k of ['client', 'project', 'person']) if (dr.newEntities[k]) ne[k] = dr.newEntities[k];
+          // only send new contacts that the document actually uses
+          if (ne.client && dr.data.clientId !== ne.client.id) delete ne.client;
+          if (ne.project && dr.data.projectId !== ne.project.id) delete ne.project;
+          if (ne.person && dr.data.personId !== ne.person.id) delete ne.person;
+          if (ne.project) ne.project = Object.assign({}, ne.project, { totalAgreed: ne.project.totalAgreed ? String(U.toPaise(ne.project.totalAgreed) || '') : '' });
+          const pr = await A.call('prepare', { typeKey: dr.typeKey, newEntities: ne, supersedes: dr.supersedes || null });
+          reservation = pr.reservation;
+          // swap temporary IDs for the real ones
+          if (pr.people) S.data.people = pr.people; if (pr.clients) S.data.clients = pr.clients; if (pr.projects) S.data.projects = pr.projects; if (pr.settings) S.data.settings = pr.settings;
+          for (const k of ['client', 'project', 'person']) { const m = pr.ids && pr.ids[k]; if (m) { for (const f in dr.data) if (dr.data[f] === m.tmp) dr.data[f] = m.id; delete dr.newEntities[k]; } }
+          persistData(); persistDrafts();
+        }
         mark('reserve', 'done');
         let bytes = null, built;
         if (!t.noPdf) {
@@ -619,12 +672,19 @@
         mark('save', 'busy');
         const meta = { recipient: built.b.recipient || '', clientId: built.b.clientId || '', projectId: built.b.projectId || '', personId: built.b.personId || '', amount: built.b.amount != null ? built.b.amount : null,
           data: Object.assign({}, dr.data), rememberDefaults: remember(dr) };
+        const body = { reservationId: reservation.id, pdf: bytes ? A.b64FromBytes(bytes) : undefined, meta };
         let res;
-        try { res = await A.call('commit', { reservationId: reservation.id, pdf: bytes ? A.b64FromBytes(bytes) : undefined, meta }, { timeout: 90000 }); }
+        try { res = await A.call('commit', body, { timeout: 90000 }); }
         catch (e) {
-          if ((e.code === 'NUMBER_TAKEN' || e.code === 'RESERVATION') && attempt === 0) { reservation = null; continue; }
-          if (e.code === 'NETWORK' && attempt === 0) { try { res = await A.call('commit', { reservationId: reservation.id, pdf: bytes ? A.b64FromBytes(bytes) : undefined, meta }, { timeout: 90000 }); } catch (e2) { throw e2; } }
-          else throw e;
+          if ((e.code === 'NUMBER_TAKEN' || e.code === 'RESERVATION') && attempt === 0) { reservation = null; pending = null; delete dr.pending; persistDrafts(); continue; }
+          if (e.code !== 'NETWORK') throw e;
+          // the save may or may not have reached the server: retry with the same reservation (the server never saves it twice)
+          try { res = await A.call('commit', body, { timeout: 90000 }); }
+          catch (e2) {
+            if (e2.code !== 'NETWORK') throw e2;
+            dr.pending = { reservation }; persistDrafts();
+            const u = new A.ApiError('UNCONFIRMED', 'The connection dropped while saving, so it is not clear whether it was saved.'); throw u;
+          }
         }
         mark('save', 'done');
         upsertRow(res.row);
@@ -657,8 +717,30 @@
       bytes ? (t.sign === 'sign'
         ? h('div', { class: 'stack sm' }, h('button', { class: 'btn primary block', type: 'button', autofocus: true, onclick: async () => { await shareOrDownload(bytes, row.fileName, true); api.close(); go('#/sign/' + row.id); } }, icon('download', 20), 'Download and sign'),
             h('button', { class: 'btn block', type: 'button', text: 'Later', onclick: () => { api.close(); go('#/register'); } }))
-        : h('div', { class: 'row2' }, h('button', { class: 'btn', type: 'button', text: 'Done', onclick: () => { api.close(); go('#/'); } }), h('button', { class: 'btn primary', type: 'button', autofocus: true, onclick: () => shareOrDownload(bytes, row.fileName) }, icon('share', 20), 'Share')))
+        : h('div', { class: 'stack sm' }, emailOf(row) ? h('button', { class: 'btn block', type: 'button', onclick: () => { api.close(); go('#/register'); setTimeout(() => emailDoc(row), 350); } }, icon('mail', 20), 'Email to ' + emailOf(row).email) : null,
+            h('div', { class: 'row2' }, h('button', { class: 'btn', type: 'button', text: 'Done', onclick: () => { api.close(); go('#/'); } }), h('button', { class: 'btn primary', type: 'button', autofocus: true, onclick: () => shareOrDownload(bytes, row.fileName) }, icon('share', 20), 'Share'))))
         : h('button', { class: 'btn primary block', type: 'button', text: 'Done', onclick: () => { api.close(); go('#/register'); } })), { label: 'Issued', onClose: () => { if (location.hash.startsWith('#/preview')) go('#/', true); } });
+  }
+
+  /* email a document from the firm's Google account to the address saved for the person or client */
+  function emailOf(row) {
+    const who = row.personId ? D.byId(S.data.people, row.personId) : row.clientId ? D.byId(S.data.clients, row.clientId) : null;
+    const em = who && String(who.email || '').trim();
+    return em && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(em) ? { email: em, name: who.name } : null;
+  }
+  function emailDoc(row) {
+    const to = emailOf(row); if (!to) return;
+    sheet(api => {
+      const btn = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
+        btn.disabled = true; btn.textContent = 'Sending…';
+        try { const r = await A.call('emailDoc', { rowId: row.id }, { timeout: 60000 }); upsertRow(r.row); api.close(); toast('Emailed to ' + r.to + '.'); render(); }
+        catch (e) { btn.disabled = false; btn.textContent = 'Send'; toast(e.message, 'warn'); }
+      } }, 'Send');
+      return h('div', { class: 'stack' }, h('h2', { class: 'sheet-t', text: 'Email this ' + (LABEL[row.type] || 'document').toLowerCase() + '?' }),
+        h('div', { class: 'card list' }, h('div', { class: 'kv' }, h('span', { text: 'To' }), h('b', { text: to.name + ' · ' + to.email })), h('div', { class: 'kv' }, h('span', { text: 'Attachment' }), h('span', { class: 'mono small', text: row.fileName }))),
+        h('p', { class: 'muted small', text: 'Sent from the firm\'s Google account, with replies going to the firm\'s email. To change the address, edit the contact first.' }),
+        h('div', { class: 'row2' }, h('button', { class: 'btn', type: 'button', text: 'Not now', onclick: api.close }), btn));
+    }, { label: 'Email document' });
   }
 
   async function shareOrDownload(bytes, name, downloadOnly) {
@@ -681,6 +763,33 @@
   }
 
   /* ====================== sign steps ====================== */
+  /* ====================== view an issued document ====================== */
+  function vView(rowId, which) {
+    const row = (S.data.register || []).find(r => r.id === rowId);
+    const signed = which === 'signed';
+    if (!row || !(signed ? row.signedFileId : row.fileId)) { go('#/register', true); return null; }
+    const zoom = { v: 1 }; let bytes = null;
+    const pages = h('div', { class: 'pages', id: 'pages' }, h('div', { class: 'loading', text: 'Opening the document…' }));
+    const info = h('span', { class: 'muted small', text: '' });
+    const redraw = () => bytes && drawPages(bytes, pages, zoom.v);
+    const zbar = h('div', { class: 'zoombar' },
+      h('button', { type: 'button', class: 'iconbtn', 'aria-label': 'Zoom out', onclick: () => { zoom.v = Math.max(1, zoom.v - 0.5); redraw(); } }, icon('zoomout', 20)), info,
+      h('button', { type: 'button', class: 'iconbtn', 'aria-label': 'Zoom in', onclick: () => { zoom.v = Math.min(3, zoom.v + 0.5); redraw(); } }, icon('zoomin', 20)));
+    const gone = row.status === 'Cancelled' || row.status === 'Superseded';
+    const body = h('div', { class: 'stack' },
+      h('div', { class: 'card view-h' }, h('div', { class: 'col grow' }, h('b', { text: rowTitle(row) }), h('span', { class: 'muted small mono', text: row.ref + (signed ? ' · signed copy' : '') })), statusPill(row.status)),
+      gone ? h('div', { class: 'note bad' }, icon('alert', 20), h('span', { text: row.status === 'Cancelled' ? 'This document was cancelled' + (row.cancelReason ? ': ' + row.cancelReason : '.') + ' Don\'t send it.' : 'This document was replaced by a correction. Don\'t send it.' })) : null,
+      zbar, pages);
+    const footer = h('div', { class: 'bottombar' },
+      h('button', { class: 'btn', type: 'button', onclick: () => bytes && shareOrDownload(bytes, row.fileName, true) }, icon('download', 20), 'Download'),
+      h('button', { class: 'btn primary grow', type: 'button', disabled: gone, onclick: () => bytes && shareOrDownload(bytes, row.fileName) }, icon('share', 20), 'Share'));
+    const key = row.id + (signed ? ':s' : '');
+    const load = viewCache.has(key) ? Promise.resolve(viewCache.get(key)) : fetchFile(row, signed ? 'signed' : 'issued').then(b => { viewCache.set(key, b); return b; });
+    load.then(b => { bytes = b; return drawPages(b, pages, zoom.v).then(() => { const n = pages.querySelectorAll('canvas').length; info.textContent = n + (n === 1 ? ' page' : ' pages'); }); })
+      .catch(e => { pages.replaceChildren(h('p', { class: 'err', text: (e && e.message) || 'The document could not be opened.' })); });
+    return shell('Register', LABEL[row.type] || 'Document', body, { back: '#/register', footer, noTabs: true });
+  }
+
   function vSign(rowId) {
     const row = (S.data.register || []).find(r => r.id === rowId);
     if (!row) { go('#/register', true); return null; }
@@ -770,8 +879,11 @@
     sheet(api => h('div', { class: 'stack sm' },
       h('div', { class: 'act-h' }, h('div', { class: 'col grow' }, h('b', { text: rowTitle(r) }), h('span', { class: 'muted small mono', text: r.ref }), h('span', { class: 'muted small', text: 'Issued ' + U.fmtDateShort(r.docDate) + (r.issuedBy ? ' by ' + r.issuedBy : '') })), statusPill(r.status)),
       r.status === 'Cancelled' && r.cancelReason ? h('p', { class: 'muted small', text: 'Cancelled: ' + r.cancelReason }) : null,
+      r.fileId ? act('doc', 'View', () => { api.close(); go('#/view/' + r.id); }) : null,
+      r.signedFileId ? act('doc', 'View signed copy', () => { api.close(); go('#/view/' + r.id + '/signed'); }) : null,
       r.fileId ? act('share', 'Share again', run(async () => { const b = await fetchFile(r); await shareOrDownload(b, r.fileName); })) : null,
       r.fileId ? act('download', 'Download', run(async () => { const b = await fetchFile(r); await shareOrDownload(b, r.fileName, true); })) : null,
+      isLive && r.fileId && emailOf(r) ? act('mail', 'Email to ' + emailOf(r).email, () => { api.close(); emailDoc(r); }) : null,
       r.signedFileId ? act('download', 'Download signed copy', run(async () => { const b = await fetchFile(r, 'signed'); await shareOrDownload(b, r.fileName, true); })) : null,
       isLive && signType && r.fileId ? act('edit', 'Sign with DigiLocker', () => { api.close(); go('#/sign/' + r.id); }) : null,
       isLive && signType ? act('upload', r.signedFileId ? 'Replace signed copy' : 'Upload signed copy', () => { api.close(); uploadSigned(r); }) : null,
@@ -784,11 +896,12 @@
       isLive ? act('trash', 'Cancel document…', () => cancelDoc(r), 'danger') : null), { label: 'Document actions' });
   }
   const CLEAR = { RC: ['amount', 'txnRef', 'towards', 'paidOn'], FP: ['projectId', 'validUntil'], OL: ['personId', 'joiningDate', 'acceptBy'], IL: ['personId', 'startDate', 'endDate', 'acceptBy'], IC: ['personId', 'startDate', 'endDate', 'workSummary', 'performanceLine', 'endedEarly'],
-    PC: ['personId', 'confirmationDate', 'olRef', 'olDate', 'appreciationLine', 'newDesignation'], XL: ['personId', 'lastWorkingDay', 'joiningDate', 'workSummary', 'conductLine', 'duesSettled'], CR: ['effective'], LT_E: [], LT_I: ['personId'], QT: ['amount', 'note'] };
+    PC: ['personId', 'confirmationDate', 'olRef', 'olDate', 'appreciationLine', 'newDesignation'], XL: ['personId', 'lastWorkingDay', 'joiningDate', 'workSummary', 'conductLine', 'duesSettled'], CR: ['effective'], LT_E: [], LT_I: ['personId'], QT: ['amount', 'note'], PS: [] };
   function issueSimilar(r) {
     const k = typeKeyOf(r); const t = T(k); if (!t) return;
     const data = Object.assign({}, r.data || {}); (CLEAR[k] || []).forEach(f => delete data[f]);
     const fresh = t.defaults(ctxBase()); for (const f of CLEAR[k] || []) if (fresh[f] != null) data[f] = fresh[f];
+    if (t.similar) Object.assign(data, t.similar(data, ctxBase()));
     const id = newDraft(k, data); go('#/draft/' + id);
   }
   function correct(r) {
@@ -814,7 +927,8 @@
     try {
       const r = await A.call('verify', { sha256: sha });
       sheet(api => h('div', { class: 'stack' }, r.match
-        ? [h('div', { class: 'done-h' }, h('span', { class: 'okmark' }, icon('check', 22)), h('h2', { class: 'sheet-t', text: 'Genuine and unchanged' })), h('p', { text: 'Matches ' + r.row.ref + (r.which === 'signed' ? ' (signed copy)' : '') + ', issued ' + U.fmtDate(r.row.docDate) + ' to ' + r.row.recipient + '. Status: ' + r.row.status + '.' })]
+        ? [h('div', { class: 'done-h' }, h('span', { class: 'okmark' }, icon('check', 22)), h('h2', { class: 'sheet-t', text: 'Genuine and unchanged' })), h('p', { text: 'Matches ' + r.row.ref + (r.which === 'signed' ? ' (signed copy)' : '') + ', issued ' + U.fmtDate(r.row.docDate) + ' to ' + r.row.recipient + '. Status: ' + r.row.status + '.' }),
+          r.which === 'signed' ? h('p', { class: 'muted small', text: 'This is the file uploaded to the register as the signed copy. It proves the file hasn\'t changed since upload; check the signature itself in Adobe Acrobat Reader.' }) : null]
         : [h('div', { class: 'done-h' }, h('span', { class: 'okmark bad' }, icon('x', 22)), h('h2', { class: 'sheet-t', text: 'No match' })), h('p', { text: 'This file does not match any document issued by the app. It may have been edited, or it was made elsewhere. A signed copy matches only if it was uploaded here.' })],
         h('button', { class: 'btn block', type: 'button', text: 'Close', onclick: api.close })), { label: 'Verify result' });
     } catch (e) { toast(e.message, 'warn'); }
@@ -922,15 +1036,25 @@
     };
     const body = h('div', { class: 'stack lg' },
       sec('Signed in', h('div', { class: 'card stack sm' }, h('div', { class: 'kv' }, h('span', { text: me.name || me.id }), h('span', { class: 'muted small', text: g ? 'Google account' : 'Username and passcode' })),
-        h('button', { type: 'button', class: 'btn', text: 'Sign out', onclick: signOut }))),
-      sec('Firm details', h('div', { class: 'stack' }, inp('proprietor', 'Proprietor', st.proprietor), inp('phone', 'Phone', st.phone), inp('email', 'Email', st.email), inp('address', 'Address', st.address, { area: 1 }), inp('udyamNo', 'Udyam Reg. No.', st.udyamNo),
+        h('button', { type: 'button', class: 'btn', text: 'Sign out', onclick: askSignOut }))),
+      g ? sec('Firm details', h('div', { class: 'stack' }, inp('proprietor', 'Proprietor', st.proprietor), inp('phone', 'Phone', st.phone), inp('email', 'Email', st.email), inp('address', 'Address', st.address, { area: 1 }), inp('udyamNo', 'Udyam Reg. No.', st.udyamNo),
         inp('nextProjectNumber', 'Next Project ID number', st.nextProjectNumber, { num: 1 }), h('p', { class: 'help', text: 'Printed on every document from now on. Next project will be P' + pad(st.nextProjectNumber || 1, 3) + '.' }),
-        h('button', { type: 'button', class: 'btn primary', text: 'Save firm details', onclick: saveFirm }))),
+        h('button', { type: 'button', class: 'btn primary', text: 'Save firm details', onclick: saveFirm })))
+        : sec('Firm details', h('div', { class: 'card list' }, [['Proprietor', st.proprietor], ['Phone', st.phone], ['Email', st.email], ['Address', st.address], ['Udyam Reg. No.', st.udyamNo || '—'], ['Next Project ID', 'P' + pad(st.nextProjectNumber || 1, 3)]].map(([k, v]) => h('div', { class: 'kv' }, h('span', { text: k }), h('span', { text: v || '' }))),
+          h('p', { class: 'muted small', text: 'These are printed on every document, so they can be changed only after signing in with an approved Google account.' }))),
       sec('Signatories and managers', h('p', { class: 'muted', text: 'Set who can sign documents and who can be a reporting manager on each person in Contacts › Team. The Council of Architecture number is stored on the person.' }), h('a', { href: '#/contacts', class: 'link', text: 'Open Team' })),
       g ? accessSection() : sec('Access', h('p', { class: 'muted', text: 'Access settings can be changed only after signing in with an approved Google account.' })),
-      sec('Tools', h('div', { class: 'stack sm' }, h('button', { type: 'button', class: 'btn', onclick: verifyCopy }, icon('shield', 20), 'Verify a copy'), h('button', { type: 'button', class: 'btn', onclick: () => { refresh().then(() => toast('Up to date.')); } }, icon('redo', 20), 'Reload data'))),
-      sec('About', h('div', { class: 'card stack sm' }, h('b', { text: 'POORI' }), h('span', { class: 'muted small', text: 'Print Official Office Records Instantly · version ' + V }), h('span', { class: 'muted small', text: 'Montserrat (SIL Open Font License), pdf-lib (MIT), PDF.js (Apache 2.0).' }))));
+      sec('Tools', h('div', { class: 'stack sm' }, h('button', { type: 'button', class: 'btn', onclick: verifyCopy }, icon('shield', 20), 'Verify a copy'), g ? h('button', { type: 'button', class: 'btn', onclick: showActivity }, icon('clock', 20), 'Recent activity') : null, h('button', { type: 'button', class: 'btn', onclick: () => { refresh().then(() => toast('Up to date.')); } }, icon('redo', 20), 'Reload data'))),
+      sec('About', h('div', { class: 'card stack sm' }, h('b', { text: 'POORI' }), h('span', { class: 'muted small', text: 'Paper Out, On Record, Instantly · version ' + V }), h('span', { class: 'muted small', text: 'Montserrat (SIL Open Font License), pdf-lib (MIT), PDF.js (Apache 2.0).' }))));
     return shell('Settings', 'Settings', body);
+  }
+  const ACT = { login: 'Signed in', 'login-fail': 'Wrong passcode', 'login-locked': 'Passcode sign-in locked', 'login-denied': 'Google account refused', issue: 'Issued', download: 'Downloaded', cancel: 'Cancelled', status: 'Status changed', 'signed-copy': 'Signed copy uploaded', settings: 'Firm details changed', user: 'User changed', allowlist: 'Access list changed', 'signout-all': 'Signed out everywhere', 'add-Clients': 'Client added', 'edit-Clients': 'Client edited', 'add-People': 'Person added', 'edit-People': 'Person edited', 'add-Projects': 'Project added', 'edit-Projects': 'Project edited' };
+  async function showActivity() {
+    let r; try { r = await A.call('activity'); } catch (e) { toast(e.message, 'warn'); return; }
+    sheet(api => h('div', { class: 'stack' }, h('h2', { class: 'sheet-t', text: 'Recent activity' }), h('p', { class: 'muted small', text: 'Last 200 events, newest first. Passcodes and document contents are never recorded.' }),
+      h('div', { class: 'card list activity' }, r.items.length ? r.items.map(x => h('div', { class: 'li' }, h('span', { class: 'col grow' }, h('b', { text: (ACT[x.action] || x.action) + (x.detail ? ' · ' + ({ google: 'Google', passcode: 'passcode' }[x.detail] || x.detail) : '') }), h('span', { class: 'muted small', text: x.who + ' · ' + new Date(x.at).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }) })),
+        /fail|locked|denied|signout-all/.test(x.action) ? h('span', { class: 'status s-declined', text: '!' }) : null)) : h('p', { class: 'muted', text: 'Nothing yet.' })),
+      h('button', { class: 'btn block', type: 'button', text: 'Close', onclick: api.close })), { label: 'Recent activity' });
   }
   function accessSection() {
     const emails = (S.data.allowlist || []).slice();
@@ -956,16 +1080,20 @@
       const pc = h('input', { id: 'up', type: 'password', maxlength: 128, autocomplete: 'new-password' });
       const err = h('p', { class: 'err', role: 'alert' });
       return h('div', { class: 'stack' }, h('h2', { class: 'sheet-t', text: u ? 'Reset passcode for ' + u.username : 'Add user' }),
-        field('Username', un, 'uu', { help: '3–32 characters: letters, digits, dot, dash, underscore.' }), field('Name', dn, 'ud'), field('New passcode', pc, 'up', { help: 'At least 12 characters. Share it in person, not by message.' }), err,
+        field('Username', un, 'uu', { help: '3–32 characters: letters, digits, dot, dash, underscore. Avoid first names: a username that is easy to guess lets anyone lock it for 30 minutes.' }), field('Name', dn, 'ud'), field('New passcode', pc, 'up', { help: 'At least 12 characters, e.g. four unrelated words. Not the username, the firm name or 123456. Share it in person, not by message.' }), err,
         h('div', { class: 'row2' }, h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: api.close }), h('button', { class: 'btn primary', type: 'button', text: 'Save', onclick: async () => {
           if (pc.value.length < 12) { err.textContent = 'Passcode must be at least 12 characters.'; return; }
           try { const r = await A.call('setUser', { username: un.value, displayName: dn.value, passcode: pc.value, active: true }); S.data.users = r.users; persistData(); api.close(); toast('Saved. Other devices using this username are signed out.'); render(); }
           catch (e) { err.textContent = e.message; } } })));
     }, { label: 'User' });
   }
+  function askSignOut() {
+    const n = myDrafts().length;
+    if (!n) return signOut();
+    confirmSheet('Sign out?', n + (n === 1 ? ' unfinished draft' : ' unfinished drafts') + ' on this phone will be deleted, along with the saved records.', 'Sign out', signOut, true);
+  }
   function signOut() {
-    S.session = null; A.store.del('session'); A.store.del('data');
-    S.data = { settings: {}, people: [], clients: [], projects: [], register: [], users: [], allowlist: [] };
+    wipeRecords(); S.drafts = {}; A.store.del('drafts');
     try { if (self.google && google.accounts) google.accounts.id.disableAutoSelect(); } catch (e) {}
     go('#/signin', true);
   }
@@ -976,6 +1104,7 @@
 
   /* ====================== boot ====================== */
   if (!A.store.ok()) document.body.prepend(h('div', { id: 'offline', class: 'bad' }, h('span', { text: 'This browser is blocking storage (private mode?). Drafts and sign-in won\'t be kept.' })));
+  if (sessionLive()) claimDrafts();
   render();
   if (S.session) refresh(true);
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js?v=' + V).catch(() => {});

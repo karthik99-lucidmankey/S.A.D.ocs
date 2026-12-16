@@ -1,5 +1,5 @@
 /* Offline cache for the app shell. Server calls are never cached. */
-const V = '1.0.0';
+const V = '1.2.0';
 const CACHE = 'adrah-docs-' + V;
 const FILES = ['./', 'index.html', 'app.css', 'config.js', 'util.js', 'fontmetrics.js', 'pdf-lib.min.js', 'pdfengine.js', 'docs.js', 'ui.js', 'api.js', 'app.js',
   'pdf.min.js', 'pdf.worker.min.js', 'Montserrat-400.ttf', 'Montserrat-500.ttf', 'Montserrat-600.ttf', 'logo.png', 'watermark.png', 'icon-192.png', 'manifest.json'];
